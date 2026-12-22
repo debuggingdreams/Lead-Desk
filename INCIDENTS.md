@@ -1,67 +1,79 @@
-# Lead Desk incident report
+# INCIDENTS
 
-This report records the root causes found in the supplied codebase and the corresponding fixes. The fixes are intentionally narrow and retain the existing React, Express, and SQLite architecture.
+This file contains the six issues I investigated for the Lead Desk assignment. I checked the related code, made the changes, and added regression tests so the same problems can be caught in future runs.
 
-## 1. Leads missing from the morning digest
+## 1. Leads submitted late at night were missing from the morning digest
 
-**How it was found:** `server/lib/digest.js` constructed the start of the reporting day with `new Date(\`${ymd}T00:00:00\`)`, which interprets the timestamp in the host machine's local timezone. The end of the window was explicitly expressed with the IST offset. The two boundaries therefore depended on different timezone rules.
+**What I checked:** I looked at the date range used by the daily digest in `server/lib/digest.js`.
 
-**Cause:** The digest relied on the Lambda host's local timezone being IST. A cloud region does not guarantee that the runtime's local timezone is IST. The inclusive end-of-day comparison also made the window less robust than a half-open interval.
+**What caused it:** The start of the day was created using the machine's local timezone, while the other boundary used an explicit IST offset. This could give the wrong date range when the code runs on a server that is not using IST.
 
-**Fix:** Calculate the previous IST calendar date explicitly, convert its midnight and the following midnight to UTC instants, and query using `created_at >= start AND created_at < end`. The same helper is reusable for other IST calendar-day queries.
+**What I changed:** I changed the date calculation to work with the IST calendar day explicitly. The database query now uses a start-inclusive and end-exclusive range, so it checks `created_at >= start` and `created_at < end`.
 
-**Regression test:** A fixed 9:00 AM IST clock verifies the exact UTC boundaries and confirms that leads at both ends of the previous IST day are included while the next day's first instant is excluded.
+**Test added:** I added a test using a fixed clock to check the UTC boundaries for an IST day, including records at the beginning and end of the range.
 
-## 2. Today's counter resets or differs between live instances
+## 2. Today's lead counter could reset on the live site
 
-**How it was found:** `server/app.js` stored `leadsToday` and `counterDay` in module-local variables and incremented them only when a lead was submitted to that particular process.
+**What I checked:** I checked how `/api/stats` calculated the number of leads received today.
 
-**Cause:** Process memory is neither durable nor shared. A restarted process loses the count, and multiple Lambda instances maintain different values.
+**What caused it:** The counter was kept in variables inside the running Node.js process. Those values are lost when the process restarts, and separate server instances do not share them.
 
-**Fix:** Remove the in-memory counter. Calculate the count from the shared SQLite database on every `/api/stats` request, using the current IST calendar day's UTC boundaries. The count survives restarts and is consistent across instances.
+**What I changed:** I removed the in-memory counter and calculate the total from the database using the current IST day's date range.
 
-**Regression test:** Insert records inside and outside a fixed IST day and assert that `/api/stats` counts only the records in that day.
+**Test added:** I added a test with records inside and outside the selected IST day and checked that only the records from that day are counted.
 
-## 3. Leads list becomes slow as records grow
+## 3. The leads list was making too many database queries
 
-**How it was found:** The `/api/leads` route first loaded all matching leads, then issued an owner lookup and a notes-count query separately for every lead.
+**What I checked:** I reviewed the query used by the leads list endpoint.
 
-**Cause:** The route generated an N+1 query pattern, causing many database round trips. The relevant filter/order and foreign-key lookup columns also had no supporting indexes.
+**What caused it:** The application first loaded the leads and then ran extra queries for each lead to get the owner and notes count. This creates an N+1 query problem and becomes slower as the list grows.
 
-**Fix:** Fetch leads, owner names, and note counts in one `LEFT JOIN`/aggregate query. Add indexes for `created_at`, `(team, created_at)`, and `notes.lead_id` in a new migration.
+**What I changed:** I changed the list query to fetch the lead information, owner name, and notes count together using joins and aggregation. I also added indexes for the columns used for filtering, sorting, and looking up notes.
 
-**Regression test:** Verify the list still returns the owner and note-count fields and that the supporting indexes exist. The route implementation now contains one list query rather than per-row lookups.
+**Test added:** I added checks for the returned owner and notes-count information and for the required indexes.
 
-## 4. Sales managers can see Accounts leads
+## 4. Managers could see leads belonging to another team
 
-**How it was found:** `server/lib/access.js` returned an unrestricted predicate for both admins and managers. In addition, the lead-detail and add-note routes fetched a lead by ID without applying the caller's access scope.
+**What I checked:** I checked the shared access logic and the routes for viewing a lead and adding a note.
 
-**Cause:** The manager role was treated like the admin role, and authorization was enforced on the list route only.
+**What caused it:** Managers were given the same unrestricted scope as admins. Also, checking access only in the list was not enough because a lead could be requested directly by its ID.
 
-**Fix:** Keep unrestricted access for admins, scope managers to their own team, and retain the existing team-plus-owner rule for members. Apply the same visibility predicate to lead details and note creation.
+**What I changed:** Admins keep access to all leads. Managers are limited to their own team, and members are limited by their team and ownership rules. I applied the access check to the individual lead and note routes as well.
 
-**Regression test:** A sales manager can list and open a Sales lead but receives 404 for an Accounts lead, including when trying to add a note to it.
+**Test added:** I added tests to check that a Sales manager can access a Sales lead but cannot access an Accounts lead through the list or direct lead routes.
 
-## 5. Existing notes appear empty after migration
+## 5. Existing notes appeared empty after the migration
 
-**How it was found:** `server/migrations/003_notes_content.sql` adds the nullable `content` column and then runs `UPDATE notes SET content = body WHERE content IS NOT NULL`.
+**What I checked:** I reviewed `server/migrations/003_notes_content.sql` and the later note handling code.
 
-**Cause:** Immediately after adding the column, legacy rows have `content = NULL`. The condition therefore excludes exactly the rows that need to be backfilled.
+**What caused it:** The migration added a `content` column and then tried to copy old note text using a condition that selected rows where `content` was not NULL. Newly added columns are NULL for the existing rows, so those rows were skipped.
 
-**Fix:** Do not edit migration 003 because the README states migrations 001–003 have already run in production. Add migration 004 to copy `body` into `content` wherever `content IS NULL`. New notes continue writing both columns for compatibility.
+**What I changed:** I left migration 003 unchanged because the assignment says it has already run in production. I added a new migration that copies `body` into `content` where `content` is NULL. New notes continue to support the existing fields.
 
-**Regression test:** Insert a legacy-style note with a non-empty `body` and NULL `content`, execute migration 004, and assert that the content is preserved.
+**Test added:** I added a test with an old-style note that has text in `body` and NULL in `content`, then checked that the migration preserves the note text.
 
-## 6. Duplicate leads and thank-you messages after repeated submissions
+## 6. Repeated form submissions created duplicate leads and thank-you messages
 
-**How it was found:** The form generated and sent `submission_id`, and the database had a `submission_id` column, but the API ignored it when inserting. The API also sent the thank-you email before attempting the insert.
+**What I checked:** I followed the submission ID from the enquiry form to the API and database insert.
 
-**Cause:** Repeated taps or network retries were treated as new requests. There was no database uniqueness constraint or idempotent request handling.
+**What caused it:** The form sent a submission ID, and the database had a column for it, but the API did not use it to identify a retry. Repeated requests could therefore create another lead. The thank-you message was also queued before the insert was confirmed.
 
-**Fix:** Add a partial unique index for non-NULL submission IDs. Insert with SQLite's conflict-safe `ON CONFLICT ... DO NOTHING RETURNING` form. Send the thank-you message only when a new row was inserted; for a retry, return the existing lead ID without sending another message. Requests without a submission ID remain supported.
+**What I changed:** I added a uniqueness rule for non-NULL submission IDs and made the insert safe to retry. The thank-you message is added only when a new lead is inserted. If the same submission is received again, the API returns the existing lead instead of creating another one. The form also disables its Send button while a request is in progress.
 
-**Regression test:** Submit the same payload and submission ID twice and assert one lead, one outbox message, and the same lead ID in both responses.
+**Test added:** I added a regression test that submits the same submission ID more than once and checks that there is only one lead and one thank-you message.
 
-## Verification notes
+## Additional note about the sample data
 
-Run `npm test` from the repository root. The test suite includes the existing checks plus regression tests for the six incidents. The migration is additive; already-applied migrations 001–003 are left unchanged.
+While manually checking the Leads page, I noticed that the sample data generator reused display names. The records had different IDs and email addresses, so they were not duplicate form submissions, but the repeated names made the list look duplicated. I updated the sample data generator to create distinct names and email addresses so the demo data is easier to check.
+
+## How I checked the changes
+
+I ran the project's automated tests locally and checked the application manually. The manual checks included submitting an enquiry, refreshing the leads list, checking the dashboard count, switching between sample users, checking notes, and trying repeated submissions.
+
+The test command is:
+
+```bash
+npm test
+```
+
+The project setup and run instructions are in [README.md](./README.md).
